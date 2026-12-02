@@ -1,5 +1,5 @@
 import { area, expand } from "./layout.js";
-import type { Choice, Layout, Page, Rect } from "./layout.js";
+import type { Choice, Layout, PageFrame, Rect } from "./layout.js";
 
 export interface Window {
   core: Rect;
@@ -16,7 +16,7 @@ export interface PageGeometry {
   integralBytes: number;
 }
 
-function clipped(rect: Rect, page: Page): Rect {
+function clipped(rect: Rect, page: PageFrame): Rect {
   function bound(value: number, offset: number, limit: number): number {
     return Math.max(0, Math.min(limit, value + offset));
   }
@@ -37,7 +37,7 @@ function bandParts(core: Rect, outer: Rect): Rect[] {
   ];
 }
 
-function windowFor(choice: Choice, page: Page): Window {
+function windowFor(choice: Choice, page: PageFrame): Window {
   const outer = expand(choice.core, choice.border);
   const coreSize = area(choice.core);
   return {
@@ -51,7 +51,7 @@ function windowFor(choice: Choice, page: Page): Window {
   };
 }
 
-export function geometry(layout: Layout, page: Page): PageGeometry {
+export function geometry(layout: Layout, page: PageFrame): PageGeometry {
   const windows = layout.questions.map(question => question.choices.map(choice => windowFor(choice, page)));
   const flat = windows.flat();
   return {

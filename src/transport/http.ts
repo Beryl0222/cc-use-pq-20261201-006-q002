@@ -156,6 +156,20 @@ async function route(request: IncomingMessage, service: Workbench): Promise<Repl
         return registered(service.submitReview(await body(request, false)));
       case "profiles":
         return reply(service.profile(await body(request, false)));
+      case "plans":
+        return registered(service.registerPlan(await body(request, false)));
+      case "assemblies":
+        return registered(service.startAssembly(await body(request, false)));
+      case "observations":
+        return registered(service.submitObservation(await body(request, false)));
+      case "observes":
+        return reply(service.observe(await body(request, false)));
+      case "compares":
+        return reply(service.compare(await body(request, false)));
+      case "recomputes":
+        return reply(service.recompute(await body(request, false)));
+      case "stations":
+        return reply(service.stationFrame(await body(request, false)));
     }
   }
   if (request.method === "GET") {
@@ -173,6 +187,10 @@ async function route(request: IncomingMessage, service: Workbench): Promise<Repl
           return reply(service.qualification(key));
         case "runs":
           return reply(service.run(key));
+        case "plans":
+          return reply(service.plan(key));
+        case "assemblies":
+          return reply(service.assembly(key));
       }
     }
   }

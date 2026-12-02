@@ -41,12 +41,15 @@ export interface LayoutRef {
   revision: number;
 }
 
-export interface Page {
-  id: string;
+export interface PageFrame {
   width: number;
   height: number;
   dx: number;
   dy: number;
+}
+
+export interface Page extends PageFrame {
+  id: string;
   logits: (number | null)[];
 }
 
@@ -56,6 +59,10 @@ export const MAX_SHIFT = 32;
 
 export function area(rect: Rect): number {
   return (rect.x1 - rect.x0) * (rect.y1 - rect.y0);
+}
+
+export function roundScoreValue(value: number): number {
+  return Math.round(value * 1_000_000) / 1_000_000;
 }
 
 export function expand(core: Rect, border: number): Rect {
@@ -186,7 +193,7 @@ export function readPage(value: unknown, path: string): Page {
   };
 }
 
-export function checkAlignment(layout: Layout, page: Page): void {
+export function checkAlignment(layout: Layout, page: PageFrame & { id: string }): void {
   if (Math.abs(page.dx) > layout.maxShift || Math.abs(page.dy) > layout.maxShift) {
     reject(`页面 ${page.id} 偏移量超出版式允许范围`);
   }

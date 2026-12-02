@@ -1,7 +1,7 @@
-import { ContractError, conflict, digest, id, missing, object } from "../contract.js";
-import { DEFAULT_BUDGET, readKernel } from "../operator/execute.js";
+import { ContractError, conflict, digest, id, missing, object, reject } from "../contract.js";
+import { DEFAULT_BUDGET, planPages, readKernel, runPage } from "../operator/execute.js";
 import type { Budget } from "../operator/execute.js";
-import { layoutKey, readLayout, readRef } from "../operator/layout.js";
+import { layoutKey, readLayout, readPage, readRef } from "../operator/layout.js";
 import { profile } from "../operator/profile.js";
 import type { Layout } from "../operator/layout.js";
 import { activate, getLayout, readActivation, readCertificate, releaseUsable } from "../release/catalog.js";
@@ -16,6 +16,42 @@ import { replayRun } from "./replay.js";
 import { checkReview, readReview, reviewKey, reviewQueue } from "./review.js";
 import type { ReviewInput } from "./review.js";
 import { GENESIS, Journal } from "./journal.js";
+import {
+  applyCommit,
+  applyObservation,
+  checkAssemblyAlignment,
+  compareView,
+  displacedBy,
+  frozenBy,
+  heldBy,
+  invalidatedBy,
+  newAssembly,
+  planCommit,
+  preparedFor,
+  readAssemblyInput,
+  readObservationInput,
+  readPlanInput,
+  recomputeObservation,
+  readFrame,
+  sameFrame,
+  view,
+} from "./stations.js";
+import type {
+  AssemblySeed,
+  AssemblyState,
+  AssemblyView,
+  CommittedQuestion,
+  CompareView,
+  ObservationOutcome,
+  ObservationRecord,
+  PlanRecord,
+} from "./stations.js";
+import { observe, prepare, validateSegments, windowOf, zoneWork } from "../operator/zones.js";
+import type { Segment } from "../operator/zones.js";
+
+function segmentKey(segment: Segment): string {
+  return `${segment.zone}|${segment.question}|${segment.choice}`;
+}
 
 interface RegisteredSuite {
   suite: Suite;
@@ -28,7 +64,11 @@ type Event =
   | { type: "qualification"; report: Qualification }
   | { type: "release"; release: Release }
   | { type: "run"; run: Run }
-  | { type: "review"; review: ReviewInput };
+  | { type: "review"; review: ReviewInput }
+  | { type: "plan"; record: PlanRecord }
+  | { type: "assembly"; seed: AssemblySeed }
+  | { type: "observation"; record: ObservationRecord; commits: CommittedQuestion[] }
+  | { type: "commit"; assembly: string; commits: CommittedQuestion[] };
 
 interface Change<T> {
   result: T;
@@ -44,6 +84,8 @@ export class Workbench {
   private readonly releases = new Map<string, Release[]>();
   private readonly runs = new Map<string, Run>();
   private readonly reviews = new Map<string, Map<string, ReviewInput>>();
+  private readonly plans = new Map<string, PlanRecord>();
+  private readonly assemblies = new Map<string, AssemblyState>();
   private readonly journal: Journal<Event>;
   private readonly budget: Readonly<Budget>;
   private index = 0;
@@ -143,6 +185,46 @@ export class Workbench {
         checkReview(run, getLayout(this.layouts, run.layout), review);
         entries.set(key, review);
         this.reviews.set(review.run, entries);
+        return;
+      }
+      case "plan": {
+        const { record } = event;
+        if (this.plans.has(record.id) || !this.layouts.has(layoutKey(record.layout))) {
+          this.broken("分区计划重复或缺少版式");
+        }
+        this.plans.set(record.id, record);
+        return;
+      }
+      case "assembly": {
+        const { seed } = event;
+        const plan = this.plans.get(seed.plan);
+        if (this.assemblies.has(seed.id)) {
+          this.broken("页面会合重复入账");
+        }
+        if (!plan || plan.layoutDigest !== seed.layoutDigest
+            || layoutKey(seed.layout) !== layoutKey(plan.layout)) {
+          this.broken("页面会合缺少匹配的分区计划");
+        }
+        this.assemblies.set(seed.id, newAssembly(seed));
+        return;
+      }
+      case "observation": {
+        const { record, commits } = event;
+        const assembly = this.assemblies.get(record.assembly);
+        if (!assembly || assembly.observations.has(record.id)) {
+          this.broken("观测重复或缺少页面会合");
+        }
+        applyObservation(assembly, record);
+        applyCommit(assembly, commits);
+        return;
+      }
+      case "commit": {
+        const { assembly: assemblyId, commits } = event;
+        const assembly = this.assemblies.get(assemblyId);
+        if (!assembly || commits.some(commit => assembly.committed.has(commit.id))) {
+          this.broken("会合承诺缺少页面会合或重复");
+        }
+        applyCommit(assembly, commits);
         return;
       }
       default:
@@ -331,6 +413,306 @@ export class Workbench {
     this.refresh();
     const run = this.requireRun(runId);
     return structuredClone(reviewQueue(run, this.reviews.get(run.id) ?? new Map(), offset, limit, pendingOnly));
+  }
+
+  private requireAssembly(assemblyId: string): AssemblyState {
+    const assembly = this.assemblies.get(id(assemblyId, "assembly"));
+    if (!assembly) {
+      missing("未找到该页面会合");
+    }
+    return assembly;
+  }
+
+  private requirePlan(planId: string): PlanRecord {
+    const record = this.plans.get(id(planId, "plan"));
+    if (!record) {
+      missing("未找到该分区计划");
+    }
+    return record;
+  }
+
+  registerPlan(value: unknown): Registration<PlanRecord> {
+    const row = object(value, "plan", ["id", "layout", "layoutDigest", "zones"]);
+    const planId = id(row.id, "plan.id");
+    return this.transact<Registration<PlanRecord>>(() => {
+      const ref = readRef(row.layout);
+      const layout = getLayout(this.layouts, ref);
+      if (row.layoutDigest !== undefined && row.layoutDigest !== digest(layout)) {
+        reject("分区计划声明的版式指纹与登记版式不一致");
+      }
+      const input = readPlanInput({ id: planId, layout: row.layout, zones: row.zones }, layout);
+      const record: PlanRecord = {
+        id: input.id,
+        layout: { id: layout.id, revision: layout.revision },
+        layoutDigest: digest(layout),
+        plan: input.plan,
+      };
+      const existing = this.plans.get(record.id);
+      if (existing) {
+        if (digest(existing) !== digest(record)) {
+          conflict("分区计划标识已经绑定其他内容");
+        }
+        return { result: { data: structuredClone(existing), replay: true } };
+      }
+      return { result: { data: structuredClone(record), replay: false }, event: { type: "plan", record } };
+    });
+  }
+
+  plan(planId: string): PlanRecord {
+    this.refresh();
+    return structuredClone(this.requirePlan(planId));
+  }
+
+  startAssembly(value: unknown): Registration<AssemblyView> {
+    const input = readAssemblyInput(value);
+    return this.transact<Registration<AssemblyView>>(() => {
+      const prior = this.assemblies.get(input.id);
+      if (prior) {
+        if (prior.plan !== input.plan || prior.pageId !== input.page.id || !sameFrame(prior.page, input.page)
+            || prior.mode !== input.mode || prior.generation !== input.generation) {
+          conflict("页面会合标识已经绑定其他计划或页面");
+        }
+        return { result: { data: this.assemblyView(prior), replay: true } };
+      }
+      const record = this.requirePlan(input.plan);
+      const layout = getLayout(this.layouts, record.layout);
+      checkAssemblyAlignment(layout, input.page);
+      let generation: number | null = null;
+      let certificate: string | null = null;
+      if (input.mode === "live") {
+        const release = input.generation === null
+          ? this.releases.get(layout.id)?.at(-1) ?? null
+          : this.releases.get(layout.id)?.[input.generation - 1] ?? null;
+        if (!release) {
+          missing("该版式没有已发布修订");
+        }
+        if (release.layout.revision !== layout.revision) {
+          conflict("页面会合引用的发布代不属于该版式修订");
+        }
+        releaseUsable(release, this.budget);
+        generation = release.generation;
+        certificate = release.certificate;
+      }
+      const seed: AssemblySeed = {
+        id: input.id,
+        mode: input.mode,
+        plan: record.id,
+        planDigest: digest(record.plan),
+        layout: { id: layout.id, revision: layout.revision },
+        layoutDigest: digest(layout),
+        page: {
+          width: input.page.width,
+          height: input.page.height,
+          dx: input.page.dx,
+          dy: input.page.dy,
+        },
+        pageId: input.page.id,
+        generation,
+        certificate,
+        budget: { ...this.budget },
+      };
+      return {
+        result: { data: structuredClone(view(layout, newAssembly(seed), record.plan)), replay: false },
+        event: { type: "assembly", seed },
+      };
+    });
+  }
+
+  assemblyView(assembly: AssemblyState): AssemblyView {
+    const record = this.requirePlan(assembly.plan);
+    return view(getLayout(this.layouts, record.layout), assembly, record.plan);
+  }
+
+  assembly(assemblyId: string): AssemblyView {
+    this.refresh();
+    return structuredClone(this.assemblyView(this.requireAssembly(assemblyId)));
+  }
+
+  submitObservation(value: unknown): Registration<ObservationOutcome> {
+    const input = readObservationInput(value);
+    return this.transact<Registration<ObservationOutcome>>(() => {
+      const assembly = this.requireAssembly(input.assembly);
+      const record = this.requirePlan(assembly.plan);
+      const layout = getLayout(this.layouts, assembly.layout);
+      const prepared = preparedFor(layout, assembly, record.plan);
+      const segments = [...input.segments].sort((a, b) => segmentKey(a) < segmentKey(b) ? -1 : 1);
+      const inputDigest = digest({
+        assembly: input.assembly,
+        zone: input.zone,
+        revision: input.revision,
+        segments,
+      });
+      if (!record.plan.zones.some(zone => zone.id === input.zone)) {
+        reject("观测的分区不在该页面的分区计划中");
+      }
+      if (input.segments.some(segment => segment.zone !== input.zone)) {
+        reject("观测只能报告其自身分区内的分段");
+      }
+      validateSegments(prepared, input.segments);
+      const prior = assembly.observations.get(input.id);
+      if (prior) {
+        if (prior.zone !== input.zone || prior.revision !== input.revision || prior.inputDigest !== inputDigest) {
+          conflict("观测标识已经绑定其他取证");
+        }
+        return {
+          result: {
+            data: { record: structuredClone(prior), invalidated: [], duplicate: true },
+            replay: true,
+          },
+        };
+      }
+      if (input.replaces !== null && input.replaces >= input.revision) {
+        reject("替换关系须指向更早的修订");
+      }
+      const state = assembly.zones.get(input.zone);
+      const current = state?.current ?? 0;
+      if (input.revision < current) {
+        conflict("该分区已有更新的修订，不能补交旧修订");
+      }
+      const frozen = frozenBy(assembly, input.zone, prepared, input.revision);
+      if (frozen.length) {
+        conflict(`分区 ${input.zone} 已按修订 ${frozen[0].revision} 参与题目 ${frozen.map(item => item.question).join("、")} 的承诺；`
+          + "同一页上这些题的窗口只能沿用该修订，不能中途换版");
+      }
+      const merge = input.revision === current;
+      if (merge) {
+        // 同一修订的分段可以分批送达；但同一窗口片段只由一份观测提供，
+        // 否则重复报告会让重叠区域被算两次。更正须用新修订并说明失效范围。
+        const owners = heldBy(assembly, input.zone);
+        for (const segment of input.segments) {
+          const owner = owners.get(`${segment.question}|${segment.choice}`);
+          if (owner !== undefined) {
+            conflict(`修订 ${input.revision} 中窗口 ${segment.question}.${segment.choice} 已由观测 ${owner} 提供；`
+              + "更正请用新修订");
+          }
+        }
+      }
+      const displaced = displacedBy(assembly, input.zone, input.revision);
+      if (displaced.length) {
+        conflict(`该分区的修订 ${input.revision} 会使已承诺题目 ${displaced.join("、")} 失去依据；`
+          + "如需重新采集，请作为新观测办理并保留原结论");
+      }
+      const invalidated = merge ? [] : invalidatedBy(assembly, input.zone, prepared);
+      let work = 0;
+      for (const segment of input.segments) {
+        const saved = state?.revisions.get(input.revision)?.segments.get(`${segment.question}|${segment.choice}`);
+        if (saved) {
+          continue;
+        }
+        const window = windowOf(prepared, segment.question, segment.choice);
+        const part = window.parts.get(input.zone)!;
+        work += part.coreArea + part.ringArea + 8;
+      }
+      if (assembly.work + work > this.budget.visits) {
+        throw new ContractError("operator_budget", `页面会合 ${assembly.id} 的观测归约超过批次工作量预算`);
+      }
+      const stored: ObservationRecord = {
+        id: input.id,
+        assembly: input.assembly,
+        zone: input.zone,
+        revision: input.revision,
+        replaces: input.replaces,
+        segments,
+        inputDigest,
+        work,
+      };
+      const trial = structuredClone(assembly);
+      applyObservation(trial, stored);
+      const commits = planCommit(layout, trial, record.plan, prepared);
+      return {
+        result: {
+          data: { record: structuredClone(stored), invalidated, duplicate: false },
+          replay: false,
+        },
+        event: { type: "observation", record: stored, commits },
+      };
+    });
+  }
+
+  observe(value: unknown) {
+    const row = object(value, "observe", ["layout", "plan", "zone", "page"]);
+    const layout = getLayout(this.layouts, readRef(row.layout));
+    const record = this.requirePlan(id(row.plan, "plan"));
+    if (record.layoutDigest !== digest(layout)) {
+      conflict("观测使用的版式与分区计划不一致");
+    }
+    const zone = id(row.zone, "zone");
+    const result = readPage(row.page, "page");
+    if (!record.plan.zones.some(item => item.id === zone)) {
+      reject("分区计划中没有该分区");
+    }
+    return { zone, segments: observe(layout, result, record.plan, zone) };
+  }
+
+  compare(value: unknown): CompareView {
+    const row = object(value, "compare", ["assembly", "page"]);
+    const assembly = this.requireAssembly(id(row.assembly, "assembly"));
+    const record = this.requirePlan(assembly.plan);
+    const layout = getLayout(this.layouts, assembly.layout);
+    const page = readPage(row.page, "page");
+    checkAssemblyAlignment(layout, page);
+    if (!sameFrame(page, assembly.page)) {
+      reject("比较页面的尺寸或偏移与该页面会合不一致");
+    }
+    const direct = runPage(layout, planPages(layout, [page], "sparse", this.budget)[0]);
+    return structuredClone(compareView(layout, assembly, record.plan, direct.questions));
+  }
+
+  stationFrame(value: unknown) {
+    const row = object(value, "station", ["layout", "plan", "page"]);
+    const layout = getLayout(this.layouts, readRef(row.layout));
+    const record = this.requirePlan(id(row.plan, "plan"));
+    if (record.layoutDigest !== digest(layout)) {
+      conflict("工位引用基础版式与分区计划不一致");
+    }
+    const page = readFrame(row.page, "page");
+    checkAssemblyAlignment(layout, page);
+    const prepared = prepare(layout, page, record.plan);
+    return {
+      plan: structuredClone(record.plan),
+      layout: { id: layout.id, revision: layout.revision },
+      page,
+      zones: record.plan.zones.map(zone => {
+        const windows: { question: string; choice: string; coreArea: number; ringArea: number }[] = [];
+        for (const window of prepared.windows) {
+          const part = window.parts.get(zone.id);
+          if (part) {
+            windows.push({
+              question: window.question,
+              choice: window.choice,
+              coreArea: part.coreArea,
+              ringArea: part.ringArea,
+            });
+          }
+        }
+        return {
+          zone: zone.id,
+          rect: zone.rect,
+          work: zoneWork(prepared, zone.id),
+          windows,
+        };
+      }),
+    };
+  }
+
+  recompute(value: unknown) {
+    const row = object(value, "recompute", ["assembly", "observation", "page"]);
+    const assembly = this.requireAssembly(id(row.assembly, "assembly"));
+    const observationId = id(row.observation, "observation");
+    const stored = assembly.observations.get(observationId);
+    if (!stored) {
+      missing("未找到该观测");
+    }
+    const record = this.requirePlan(assembly.plan);
+    const layout = getLayout(this.layouts, assembly.layout);
+    const page = readPage(row.page, "page");
+    const segments = recomputeObservation(layout, record.plan, stored, page);
+    return {
+      observation: structuredClone(stored),
+      page: page.id,
+      matches: digest(segments) === digest(stored.segments),
+      segments,
+    };
   }
 
   private requireRun(runId: string): Run {
